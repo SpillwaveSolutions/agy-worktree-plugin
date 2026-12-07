@@ -27,18 +27,24 @@ The VM is the boundary. Antigravity's own permission system is not.
 - The provision script runs on every boot, so the rules come back after a restart.
 - The Google login lives in a throwaway keyring inside the VM. `agy-sandbox destroy` deletes it.
 
-`agy-sandbox probe` checks all of this from inside the VM.
+`agy-sandbox probe` checks all of this from inside the VM. It also checks that the admin user can reach the internet, so a `DENIED` line proves the firewall works and not that the network is down.
+
+Each job starts and ends by stopping every worker process. The worker cannot use `cron` or `at`, and it cannot change the `agy` binary (root owns `/usr/local/bin/agy`). Run one job at a time.
+
+### Residual risk
+
+`agy` needs `www.googleapis.com` (it calls `oauth2/v2/userinfo`). The same host serves Google upload APIs, such as Cloud Storage and Drive. An HTTPS proxy cannot filter by path, so a worker that follows hostile instructions in a repo could upload that job's source to a Google account it holds a token for. Delegate only code that you would be willing to show Google, and never put secrets in a delegated repo.
 
 ## Install
 
-### Claude code
+### Claude Code
 
 ```bash
 claude plugin marketplace add SpillwaveSolutions/agy-worktree-plugin
 claude plugin install agy-worktree@agy-worktree-marketplace
 ```
 
-### Grok build
+### Grok Build
 
 ```bash
 grok plugin marketplace add SpillwaveSolutions/agy-worktree-plugin
@@ -74,7 +80,7 @@ Run this once per Mac.
    agy-sandbox signin
    ```
 
-3. Check the isolation. Every line must say `DENIED` or `ABSENT`:
+3. Check the isolation. The first line must say `reachable`, and every check line must say `DENIED` or `ABSENT`:
 
    ```bash
    agy-sandbox probe

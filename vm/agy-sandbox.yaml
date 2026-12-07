@@ -28,8 +28,13 @@ provision:
 
     # Worker: no sudo, no host credentials.
     id worker || useradd -m -s /bin/bash worker
+    # No cron or at jobs for the worker, so nothing it starts outlives a job.
+    for f in /etc/cron.deny /etc/at.deny; do grep -qx worker "$f" 2>/dev/null || echo worker >> "$f"; done
+    crontab -r -u worker 2>/dev/null || true
 
     # Proxy: allows only the Google hosts that agy uses. Everything else is denied.
+    # Residual risk: www.googleapis.com also serves upload APIs (Cloud Storage, Drive). agy needs it for
+    # oauth2/v2/userinfo, and a CONNECT proxy cannot filter by path. See README "Residual risk".
     cat > /etc/tinyproxy/allow <<'A'
     ^aicode\.googleapis\.com$
     ^(daily-)?cloudcode-pa\.googleapis\.com$
@@ -67,7 +72,7 @@ provision:
     P=http://127.0.0.1:8888
     exec sudo -u worker -H env SSH_CONNECTION="${SSH_CONNECTION:-}" SSH_TTY="${SSH_TTY:-}" TERM="${TERM:-xterm}" \
       HTTPS_PROXY=$P HTTP_PROXY=$P https_proxy=$P http_proxy=$P \
-      PATH=/home/worker/.local/bin:/usr/local/bin:/usr/bin:/bin \
+      PATH=/usr/local/bin:/usr/bin:/bin \
       dbus-run-session -- bash -c 'eval "$(printf pilot | gnome-keyring-daemon --unlock --components=secrets)"; cd ~; exec "$@"' _ "$@"
     W
     chmod 755 /usr/local/bin/w-run
