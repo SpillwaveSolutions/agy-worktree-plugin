@@ -1,0 +1,36 @@
+{
+  "$schema": "https://anthropic.com/claude-code/marketplace.schema.json",
+  "name": "agy-worktree-marketplace",
+  "description": "Antigravity sandboxed worker plugin. Grok Build loads the same plugin with no extra packaging.",
+  "owner": {
+    "name": "Rick Hightower",
+    "url": "https://github.com/RichardHightower"
+  },
+  "plugins": [
+    {
+      "name": "agy-worktree",
+      "source": "./",
+      "description": "Delegate coding tasks to a headless Google Antigravity (agy -p) worker that runs with no permission prompts inside an isolated Lima VM. The driver gets a patch to review, and the work uses the user's Google AI plan quota. Claude Code, Codex, and Grok Build.",
+      "version": "0.1.0",
+      "homepage": "https://github.com/SpillwaveSolutions/agy-worktree-plugin",
+      "repository": "https://github.com/SpillwaveSolutions/agy-worktree-plugin",
+      "license": "MIT",
+      "keywords": [
+        "antigravity",
+        "agy",
+        "gemini",
+        "delegation",
+        "sandbox",
+        "lima",
+        "agent-plugins",
+        "claude-code",
+        "grok-build",
+        "codex"
+      ],
+      "author": {
+        "name": "Rick Hightower"
+      },
+      "category": "development"
+    }
+  ]
+}

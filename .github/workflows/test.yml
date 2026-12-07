@@ -1,0 +1,20 @@
+name: test
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Consistency
+        run: python3 tools/check_consistency.py
+      - name: Unit tests
+        run: python3 -m unittest discover -s tests -v
+      - name: Shell lint
+        run: shellcheck -S warning scripts/agy-delegate scripts/agy-sandbox

@@ -1,0 +1,20 @@
+{
+  "name": "agy-worktree-marketplace",
+  "interface": {
+    "displayName": "Antigravity Worker"
+  },
+  "plugins": [
+    {
+      "name": "agy-worktree",
+      "source": {
+        "source": "local",
+        "path": "."
+      },
+      "policy": {
+        "installation": "AVAILABLE",
+        "authentication": "ON_USE"
+      },
+      "category": "Coding"
+    }
+  ]
+}

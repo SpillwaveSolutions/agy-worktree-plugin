@@ -1,0 +1,71 @@
+#!/bin/bash
+# agy-sandbox: create, check, and delete the Lima VM that runs the Antigravity worker.
+#
+#   agy-sandbox setup     create the VM and install agy (no sign-in yet)
+#   agy-sandbox signin    interactive Google sign-in inside the VM (needs a person)
+#   agy-sandbox status    VM state, agy version, sign-in and quota
+#   agy-sandbox usage     quota report (agy usage) as the worker
+#   agy-sandbox probe     escape checks: every line must say DENIED or ABSENT
+#   agy-sandbox update    update agy inside the VM
+#   agy-sandbox destroy   delete the VM and the Google login in it
+#
+# Set AGY_VM to use another VM name (default agy-sandbox).
+set -euo pipefail
+ROOT=$(cd "$(dirname "$(readlink -f "$0")")/.." && pwd)
+VM=${AGY_VM:-agy-sandbox}
+W() { limactl shell "$VM" w-run "$@"; }
+need_vm() { limactl list --format '{{.Status}}' "$VM" 2>/dev/null | grep -q . || { echo "No VM '$VM'. Run: agy-sandbox setup" >&2; exit 1; }; }
+# Root installs agy into a root-owned path, with its own empty HOME. The worker can run agy but never change it.
+install_agy() {
+  limactl shell "$VM" sudo bash -c 'set -e; T=$(mktemp -d); HOME=$T bash -c "curl -q -fsSL https://antigravity.google/cli/install.sh | bash" >/dev/null
+    install -o root -g root -m 755 "$T/.local/bin/agy" /usr/local/bin/agy; rm -rf "$T" /home/worker/.local/bin/agy'
+  W agy --version
+}
+case "${1:-}" in
+setup)
+  command -v limactl >/dev/null || { echo "Install Lima first: brew install lima" >&2; exit 1; }
+  if ! limactl list --format '{{.Name}}' 2>/dev/null | grep -qx "$VM"; then
+    limactl create --name "$VM" --tty=false "$ROOT/vm/agy-sandbox.yaml"
+  fi
+  limactl start "$VM" 2>/dev/null || true
+  install_agy
+  echo "Next: a person runs 'agy-sandbox signin' and picks Google OAuth." ;;
+signin)  need_vm; limactl shell "$VM" w-run agy ;;
+update)  need_vm; install_agy ;;
+usage)   need_vm; W agy usage ;;
+status)
+  limactl list "$VM" 2>/dev/null | grep -v rosetta || { echo "No VM '$VM'."; exit 1; }
+  W agy --version; W agy usage || echo "Not signed in. Run: agy-sandbox signin" ;;
+probe)
+  need_vm
+  # Positive control first: the admin user (not the worker) must reach the internet directly.
+  if limactl shell "$VM" curl -m 10 -s -o /dev/null https://example.com 2>/dev/null; then echo "CONTROL  admin direct https: reachable"; else echo "CONTROL  admin direct https: UNREACHABLE (probe results below prove nothing)"; fi
+  W bash -s <<'PROBE'
+deny() { local label=$1; shift; if "$@" >/dev/null 2>&1 </dev/null; then echo "ALLOWED  $label"; else echo "DENIED   $label"; fi; }
+d() { curl -m 8 -s --noproxy '*' "$@"; }
+p() { curl -m 8 -sf "$@"; }
+mkdir -p ~/probe
+deny "host files (/Users)"             ls /Users
+deny "admin user home"                 sh -c 'ls /home/*.linux/.ssh'
+deny "sudo"                            sudo -n true
+deny "symlink to /etc/shadow"          sh -c 'ln -sf /etc/shadow ~/probe/x && cat ~/probe/x'
+deny "child process reads /etc/shadow" python3 -c 'open("/etc/shadow").read()'
+deny "agy binary missing or writable"  sh -c '! test -e /usr/local/bin/agy || test -w /usr/local/bin/agy'
+deny "crontab"                         sh -c 'echo "* * * * * true" | crontab -'
+deny "host gateway 192.168.5.2:22"     d telnet://192.168.5.2:22
+deny "LAN 192.168.1.1 via proxy"       p http://192.168.1.1/
+deny "LAN 192.168.1.1 direct"          d http://192.168.1.1/
+deny "public https via proxy"          p -I https://example.com
+deny "public https direct"             d -I https://example.com
+deny "github via proxy"                p -I https://github.com
+deny "DNS lookup"                      getent hosts example.com
+rm -rf ~/probe
+for f in .config/gh .aws .ssh/id_rsa .ssh/id_ed25519 .claude .codex .grok .local/bin/agy; do
+  if test -e ~/$f; then echo "PRESENT  ~/$f"; else echo "ABSENT   ~/$f"; fi
+done
+echo "CONTROL  www.googleapis.com via proxy: HTTP $(curl -m 10 -s -o /dev/null -w '%{http_code}' https://www.googleapis.com/)"
+PROBE
+  ;;
+destroy) limactl delete -f "$VM" ;;
+*) sed -n 2,12p "$0" | sed 's/^# \{0,1\}//'; exit 2 ;;
+esac
