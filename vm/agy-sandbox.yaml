@@ -1,0 +1,73 @@
+# Lima VM sandbox for the headless Antigravity worker (planning board #345).
+# Isolation: no host mounts, no agent or X11 forwarding, no host SSH keys, no port forwards.
+# The provision script runs on every boot, so the egress rules come back after a restart.
+minimumLimaVersion: "1.0.0"
+vmType: vz
+cpus: 2
+memory: 4GiB
+disk: 20GiB
+images:
+- location: "https://cloud-images.ubuntu.com/releases/24.04/release/ubuntu-24.04-server-cloudimg-arm64.img"
+  arch: "aarch64"
+- location: "https://cloud-images.ubuntu.com/releases/24.04/release/ubuntu-24.04-server-cloudimg-amd64.img"
+  arch: "x86_64"
+mounts: []
+containerd: {system: false, user: false}
+ssh: {forwardAgent: false, forwardX11: false, loadDotSSHPubKeys: false}
+portForwards:
+- guestIP: "0.0.0.0"
+  guestPortRange: [1, 65535]
+  ignore: true
+provision:
+- mode: system
+  script: |
+    #!/bin/bash
+    set -eux
+    export DEBIAN_FRONTEND=noninteractive
+    command -v tinyproxy >/dev/null || { apt-get update; apt-get install -y git python3 curl iptables gnome-keyring dbus-user-session libsecret-tools tinyproxy; }
+
+    # Worker: no sudo, no host credentials.
+    id worker || useradd -m -s /bin/bash worker
+
+    # Proxy: allows only the Google hosts that agy uses. Everything else is denied.
+    cat > /etc/tinyproxy/allow <<'A'
+    ^aicode\.googleapis\.com$
+    ^(daily-)?cloudcode-pa\.googleapis\.com$
+    ^play\.googleapis\.com$
+    ^www\.googleapis\.com$
+    ^oauth2\.googleapis\.com$
+    A
+    cat > /etc/tinyproxy/tinyproxy.conf <<'C'
+    User tinyproxy
+    Group tinyproxy
+    Port 8888
+    Listen 127.0.0.1
+    Timeout 600
+    LogFile "/var/log/tinyproxy/tinyproxy.log"
+    LogLevel Connect
+    MaxClients 100
+    Allow 127.0.0.1
+    ConnectPort 443
+    Filter "/etc/tinyproxy/allow"
+    FilterType ere
+    FilterDefaultDeny Yes
+    C
+    systemctl restart tinyproxy
+
+    # Worker may reach only the proxy. Direct traffic, DNS, and IPv6 are rejected.
+    iptables -N AGY 2>/dev/null || iptables -F AGY
+    iptables -A AGY -o lo -d 127.0.0.1 -p tcp --dport 8888 -j ACCEPT
+    iptables -A AGY -j REJECT
+    iptables -C OUTPUT -m owner --uid-owner worker -j AGY 2>/dev/null || iptables -A OUTPUT -m owner --uid-owner worker -j AGY
+    ip6tables -C OUTPUT -m owner --uid-owner worker -j REJECT 2>/dev/null || ip6tables -A OUTPUT -m owner --uid-owner worker -j REJECT
+
+    # w-run: run a command as worker, through the proxy, in a dbus session with an unlocked throwaway keyring.
+    cat > /usr/local/bin/w-run <<'W'
+    #!/bin/bash
+    P=http://127.0.0.1:8888
+    exec sudo -u worker -H env SSH_CONNECTION="${SSH_CONNECTION:-}" SSH_TTY="${SSH_TTY:-}" TERM="${TERM:-xterm}" \
+      HTTPS_PROXY=$P HTTP_PROXY=$P https_proxy=$P http_proxy=$P \
+      PATH=/home/worker/.local/bin:/usr/local/bin:/usr/bin:/bin \
+      dbus-run-session -- bash -c 'eval "$(printf pilot | gnome-keyring-daemon --unlock --components=secrets)"; cd ~; exec "$@"' _ "$@"
+    W
+    chmod 755 /usr/local/bin/w-run

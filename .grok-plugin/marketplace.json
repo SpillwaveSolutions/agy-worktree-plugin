@@ -1,0 +1,18 @@
+{
+  "name": "agy-worktree-marketplace",
+  "description": "Optional native Grok marketplace pin. Grok Build also loads .claude-plugin with no extra setup.",
+  "version": "0.1.0",
+  "plugins": [
+    {
+      "name": "agy-worktree",
+      "source": ".",
+      "description": "Delegate coding tasks to a headless Google Antigravity (agy -p) worker that runs with no permission prompts inside an isolated Lima VM. The driver gets a patch to review, and the work uses the user's Google AI plan quota. Claude Code, Codex, and Grok Build.",
+      "version": "0.1.0",
+      "compatibility": {
+        "claude_plugin": true,
+        "zero_config": true
+      },
+      "repository": "https://github.com/SpillwaveSolutions/agy-worktree-plugin"
+    }
+  ]
+}

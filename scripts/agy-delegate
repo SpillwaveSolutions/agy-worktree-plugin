@@ -1,0 +1,71 @@
+#!/bin/bash
+# agy-delegate: hand one task to the Antigravity worker in the sandbox VM, get a patch back.
+#
+#   agy-delegate <repo-dir> "<task>" [--model M] [--timeout SECONDS] [--base REV]
+#
+# The worker gets a clean export of REV (default HEAD): no .git, no uncommitted changes.
+# Your repo is never written. The patch lands in ~/.agy-delegate/jobs/<id>/patch.diff.
+# Review it, then apply it yourself:  git -C <repo-dir> apply ~/.agy-delegate/jobs/<id>/patch.diff
+#
+# Environment: AGY_VM (default agy-sandbox), AGY_MODEL (default gemini-4-neon-medium), AGY_TIMEOUT (default 1200).
+set -euo pipefail
+VM=${AGY_VM:-agy-sandbox}
+MODEL=${AGY_MODEL:-gemini-4-neon-medium}
+TIMEOUT=${AGY_TIMEOUT:-1200}
+BASE=HEAD
+
+[ $# -ge 2 ] || { sed -n 2,10p "$0" | sed 's/^# \{0,1\}//'; exit 2; }
+REPO=$(cd "$1" && pwd); TASK=$2; shift 2
+while [ $# -gt 0 ]; do
+  case $1 in
+    --model) MODEL=$2; shift 2 ;;
+    --timeout) TIMEOUT=$2; shift 2 ;;
+    --base) BASE=$2; shift 2 ;;
+    *) echo "unknown option: $1" >&2; exit 2 ;;
+  esac
+done
+[[ $MODEL =~ ^[A-Za-z0-9._-]+$ ]] || { echo "bad model name: $MODEL" >&2; exit 2; }
+[[ $TIMEOUT =~ ^[0-9]+$ ]] || { echo "bad timeout: $TIMEOUT" >&2; exit 2; }
+
+git -C "$REPO" rev-parse --git-dir >/dev/null
+REV=$(git -C "$REPO" rev-parse --verify "$BASE^{commit}")
+limactl list --format '{{.Name}}' 2>/dev/null | grep -qx "$VM" || { echo "No VM '$VM'. Run: agy-sandbox setup, then agy-sandbox signin" >&2; exit 1; }
+limactl list --format '{{.Status}}' "$VM" 2>/dev/null | grep -q Running || limactl start "$VM" >/dev/null 2>&1
+ID=$(date +%Y%m%d-%H%M%S)-$$-$(basename "$REPO" | tr -c 'A-Za-z0-9._-\n' _)
+OUT="$HOME/.agy-delegate/jobs/$ID"; mkdir -p "$OUT"
+
+# 1. Ship a clean export of the pinned revision.
+git -C "$REPO" archive --format=tar "$REV" > "$OUT/base.tar"
+limactl copy "$OUT/base.tar" "$VM:/tmp/$ID.tar" 2>/dev/null
+limactl shell "$VM" sudo bash -s "$ID" 2>/dev/null <<'GUEST'
+set -e
+J=/home/worker/jobs/$1; rm -rf "$J"; mkdir -p "$J"
+tar -xf "/tmp/$1.tar" -C "$J"; rm -f "/tmp/$1.tar"
+chown -R worker:worker /home/worker/jobs
+GUEST
+limactl shell "$VM" w-run bash -c "cd ~/jobs/$ID && git init -q && printf '__pycache__/\n*.pyc\nnode_modules/\n.venv/\n' >> .git/info/exclude && git add -A && git -c user.name=base -c user.email=base@invalid commit -qm base --allow-empty" 2>/dev/null
+
+# 2. Run the worker headless, with no permission prompts, inside the VM only.
+PROMPT="$TASK
+
+Rules: work only in the current directory. Do not commit. Do not push. When done, say which files you changed and how you checked the change."
+printf '%s' "$PROMPT" > "$OUT/prompt.txt"
+limactl copy "$OUT/prompt.txt" "$VM:/tmp/$ID.prompt" 2>/dev/null
+limactl shell "$VM" sudo chown worker "/tmp/$ID.prompt" 2>/dev/null
+set +e
+limactl shell "$VM" w-run bash -c "cd ~/jobs/$ID && timeout $TIMEOUT agy -p \"\$(cat /tmp/$ID.prompt)\" --dangerously-skip-permissions --model $MODEL --output-format json" \
+  > "$OUT/run.json" 2> "$OUT/stderr.txt"
+RC=$?
+set -e
+{ grep -v rosetta "$OUT/stderr.txt" || true; } > "$OUT/stderr.clean"; mv "$OUT/stderr.clean" "$OUT/stderr.txt"
+
+# 3. Collect the patch (new files included), then delete the job from the VM.
+limactl shell "$VM" w-run bash -c "cd ~/jobs/$ID && git add -A && git diff --cached --binary" > "$OUT/patch.diff" 2>/dev/null
+limactl shell "$VM" w-run bash -c "cd ~/jobs/$ID && git diff --cached --stat" > "$OUT/stat.txt" 2>/dev/null
+limactl shell "$VM" sudo rm -rf "/home/worker/jobs/$ID" "/tmp/$ID.prompt" 2>/dev/null
+rm -f "$OUT/base.tar"
+
+cat "$OUT/stat.txt"
+if [ -s "$OUT/stderr.txt" ]; then echo "--- worker stderr (check for skipped actions):"; cat "$OUT/stderr.txt"; fi
+printf '{"job":"%s","exit":%d,"base":"%s","patch":"%s","run":"%s"}\n' "$ID" "$RC" "$REV" "$OUT/patch.diff" "$OUT/run.json"
+exit $RC

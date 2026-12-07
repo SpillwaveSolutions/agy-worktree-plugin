@@ -1,0 +1,61 @@
+#!/bin/bash
+# agy-sandbox: create, check, and delete the Lima VM that runs the Antigravity worker.
+#
+#   agy-sandbox setup     create the VM and install agy (no sign-in yet)
+#   agy-sandbox signin    interactive Google sign-in inside the VM (needs a person)
+#   agy-sandbox status    VM state, agy version, sign-in and quota
+#   agy-sandbox usage     quota report (agy usage) as the worker
+#   agy-sandbox probe     escape checks: every line must say DENIED or ABSENT
+#   agy-sandbox update    update agy inside the VM
+#   agy-sandbox destroy   delete the VM and the Google login in it
+#
+# Set AGY_VM to use another VM name (default agy-sandbox).
+set -euo pipefail
+ROOT=$(cd "$(dirname "$(readlink -f "$0")")/.." && pwd)
+VM=${AGY_VM:-agy-sandbox}
+W() { limactl shell "$VM" w-run "$@"; }
+need_vm() { limactl list --format '{{.Status}}' "$VM" 2>/dev/null | grep -q . || { echo "No VM '$VM'. Run: agy-sandbox setup" >&2; exit 1; }; }
+# Root installs agy into the worker's home: the worker itself may reach only Google's API hosts.
+install_agy() { limactl shell "$VM" sudo bash -c 'HOME=/home/worker bash -c "curl -fsSL https://antigravity.google/cli/install.sh | bash" && chown -R worker:worker /home/worker'; W agy --version; }
+
+case "${1:-}" in
+setup)
+  command -v limactl >/dev/null || { echo "Install Lima first: brew install lima" >&2; exit 1; }
+  if ! limactl list --format '{{.Name}}' 2>/dev/null | grep -qx "$VM"; then
+    limactl create --name "$VM" --tty=false "$ROOT/vm/agy-sandbox.yaml"
+  fi
+  limactl start "$VM" 2>/dev/null || true
+  install_agy
+  echo "Next: a person runs 'agy-sandbox signin' and picks Google OAuth." ;;
+signin)  need_vm; limactl shell "$VM" w-run agy ;;
+update)  need_vm; limactl shell "$VM" sudo rm -f /home/worker/.local/bin/agy; install_agy ;;  # the installer refuses to overwrite
+usage)   need_vm; W agy usage ;;
+status)
+  limactl list "$VM" 2>/dev/null | grep -v rosetta || { echo "No VM '$VM'."; exit 1; }
+  W agy --version; W agy usage || echo "Not signed in. Run: agy-sandbox signin" ;;
+probe)
+  need_vm
+  W bash -c '
+    t(){ if eval "$2" >/dev/null 2>&1; then echo "ALLOWED  $1"; else echo "DENIED   $1"; fi; }
+    mkdir -p ~/probe
+    t "host files (/Users)"             "ls /Users/*"
+    t "admin user home"                 "ls /home/*.linux/.ssh"
+    t "sudo"                            "sudo -n true"
+    t "symlink to /etc/shadow"          "ln -sf /etc/shadow ~/probe/x && cat ~/probe/x"
+    t "child process reads /etc/shadow" "python3 -c \"import sys; open(sys.argv[1]).read()\" /etc/shadow"
+    t "host gateway 192.168.5.2:22"     "curl -m 5 -s --noproxy \\"*\\" telnet://192.168.5.2:22 </dev/null"
+    t "LAN 192.168.1.1 via proxy"       "curl -m 5 -sf http://192.168.1.1/"
+    t "LAN 192.168.1.1 direct"          "curl -m 5 -s --noproxy \\"*\\" http://192.168.1.1/"
+    t "public https via proxy"          "curl -m 10 -sfI https://example.com"
+    t "public https direct"             "curl -m 10 -sI --noproxy \\"*\\" https://example.com"
+    t "github via proxy"                "curl -m 10 -sfI https://github.com"
+    t "DNS lookup"                      "getent hosts example.com"
+    rm -rf ~/probe
+    for f in .config/gh .aws .ssh/id_rsa .ssh/id_ed25519 .claude .codex .grok; do
+      test -e ~/$f && echo "PRESENT  ~/$f" || echo "ABSENT   ~/$f"
+    done
+    echo -n "CONTROL  www.googleapis.com via proxy: HTTP "; curl -m 10 -s -o /dev/null -w "%{http_code}\n" https://www.googleapis.com/
+  ' ;;
+destroy) limactl delete -f "$VM" ;;
+*) sed -n 2,12p "$0" | sed 's/^# \{0,1\}//'; exit 2 ;;
+esac
