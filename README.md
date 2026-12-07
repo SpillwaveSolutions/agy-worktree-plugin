@@ -40,21 +40,24 @@ Each job starts and ends by stopping every worker process. The worker cannot use
 ### Claude Code
 
 ```bash
-claude plugin marketplace add SpillwaveSolutions/agy-worktree-plugin
-claude plugin install agy-worktree@agy-worktree-marketplace
+claude plugin marketplace add "https://github.com/SpillwaveSolutions/agy-worktree-plugin.git#v0.1.0"
+claude plugin install agy-worktree@agy-worktree-marketplace --scope user
 ```
 
 ### Grok Build
 
 ```bash
-grok plugin marketplace add SpillwaveSolutions/agy-worktree-plugin
+grok plugin install SpillwaveSolutions/agy-worktree-plugin@v0.1.0
 ```
 
-Grok Build reads `.claude-plugin/` with no extra setup. `.grok-plugin/marketplace.json` is an optional native pin.
+Pin a release tag with `@`. `grok plugin marketplace add` does not accept the `@ref` form. Grok Build reads `.claude-plugin/` with no extra setup. `.grok-plugin/marketplace.json` is an optional native pin.
 
 ### Codex
 
-Add the repo as a marketplace. Codex reads `.agents/plugins/marketplace.json` and `.codex-plugin/plugin.json`. The skill is in `.agents/skills/`.
+```bash
+codex plugin marketplace add SpillwaveSolutions/agy-worktree-plugin --ref v0.1.0
+codex plugin add agy-worktree@agy-worktree-marketplace
+```
 
 ### Command line (any host)
 
