@@ -40,9 +40,11 @@ Each job starts and ends by stopping every worker process. The worker cannot use
 ### Claude Code
 
 ```bash
-claude plugin marketplace add SpillwaveSolutions/agy-worktree-plugin
-claude plugin install agy-worktree@agy-worktree-marketplace
+claude plugin marketplace add "https://github.com/SpillwaveSolutions/agy-worktree-plugin.git#v0.1.0"
+claude plugin install agy-worktree@agy-worktree-marketplace --scope user
 ```
+
+On Claude Code 2.1.337, `claude plugin list --json` shows `agy-worktree@agy-worktree-marketplace` enabled at version `0.1.0` with scope `user`.
 
 ### Grok Build
 
@@ -54,7 +56,12 @@ Grok Build reads `.claude-plugin/` with no extra setup. `.grok-plugin/marketplac
 
 ### Codex
 
-Add the repo as a marketplace. Codex reads `.agents/plugins/marketplace.json` and `.codex-plugin/plugin.json`. The skill is in `.agents/skills/`.
+```bash
+codex plugin marketplace add SpillwaveSolutions/agy-worktree-plugin --ref v0.1.0
+codex plugin add agy-worktree@agy-worktree-marketplace
+```
+
+On Codex CLI 0.174.0, `codex plugin list --marketplace agy-worktree-marketplace --json` shows `agy-worktree` installed and enabled at version `0.1.0`.
 
 ### Command line (any host)
 
