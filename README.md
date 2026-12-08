@@ -47,7 +47,7 @@ claude plugin install agy-worktree@agy-worktree-marketplace
 ### Grok Build
 
 ```bash
-grok plugin marketplace add SpillwaveSolutions/agy-worktree-plugin
+grok plugin install SpillwaveSolutions/agy-worktree-plugin@v0.1.0
 ```
 
 Grok Build reads `.claude-plugin/` with no extra setup. `.grok-plugin/marketplace.json` is an optional native pin.
