@@ -1,0 +1,165 @@
+"""Exercise both normal entry points with two isolated temporary Lima fixtures."""
+import json
+import os
+from pathlib import Path
+import subprocess
+import tempfile
+import time
+import unittest
+
+ROOT = Path(__file__).resolve().parents[1]
+DELEGATE = ROOT / "scripts/agy-delegate"
+SANDBOX = ROOT / "scripts/agy-sandbox"
+
+# Each VM has an independent worker home. Collection uses git against the real
+# exported base so an empty or incorrectly attributed patch fails the test.
+FAKE_LIMA = '''#!/usr/bin/env python3
+import os, pathlib, shutil, subprocess, sys, tarfile, time
+root = pathlib.Path(os.environ["FIXTURE"])
+args = sys.argv[1:]
+op = args.pop(0)
+if op == "list":
+    vm = args[-1]
+    if vm not in ("alpha", "beta"): sys.exit(1)
+    print("Running"); sys.exit()
+if op == "copy":
+    src, dst = args
+    vm, path = dst.split(":", 1)
+    shutil.copy(src, root / vm / pathlib.Path(path).name); sys.exit()
+assert op == "shell", args
+vm = args.pop(0)
+guest = root / vm
+def git(*cmd): return subprocess.run(["git", "-C", str(job), *cmd], check=True)
+if args[:2] == ["sudo", "pkill"]: sys.exit()
+if args[:3] == ["sudo", "bash", "-s"]:
+    ident = args[-1]
+    job = guest / ident
+    job.mkdir()
+    with tarfile.open(guest / (ident + ".tar")) as tar:
+        tar.extractall(job)
+    (guest / "active").write_text(ident)
+    sys.exit()
+if args[:3] == ["sudo", "bash", "-c"]:
+    active = guest / "active"
+    if active.exists():
+        shutil.rmtree(guest / active.read_text()); active.unlink()
+    sys.exit()
+if args[0:2] == ["sudo", "chown"]: sys.exit()
+if args[:3] == ["w-run", "agy", "usage"]: sys.exit(int((guest / "unsigned").exists()))
+job = guest / (guest / "active").read_text()
+if args[:2] == ["w-run", "git"]: git("rev-parse", "HEAD"); sys.exit()
+assert args[:3] == ["w-run", "bash", "-c"], args
+cmd = args[-1]
+if "git init" in cmd:
+    git("init", "-q"); git("add", "-A"); git("-c", "user.name=test", "-c", "user.email=test@invalid", "commit", "-qm", "base")
+elif "timeout" in cmd:
+    marker = (job / "marker").read_text()
+    (guest / "running").touch()
+    for _ in range(200):
+        if (guest / "finish").exists(): break
+        time.sleep(0.05)
+    else: sys.exit(99)
+    assert len(list(guest.glob("*/marker"))) == 1
+    (job / "output").write_text(marker)
+    print('{"ok": true}')
+elif "git diff" in cmd:
+    git("add", "-A")
+    git("diff", "--cached", "--stat" if "--stat" in cmd else "--binary", cmd.split()[-1])
+else: raise ValueError(cmd)
+'''
+
+
+class Pool(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.root = Path(temp.name)
+        self.env = dict(os.environ, HOME=temp.name, FIXTURE=temp.name,
+                        PATH=temp.name + ":" + os.environ["PATH"],
+                        AGY_VMS="alpha,beta", AGY_POOL_WAIT="0")
+        self.env.pop("AGY_VM", None)
+        path = self.root / "limactl"
+        path.write_text(FAKE_LIMA)
+        path.chmod(0o755)
+        for vm in ("alpha", "beta"):
+            (self.root / vm).mkdir()
+        self.repo = self.root / "repo"
+        subprocess.run(["git", "init", "-q", self.repo], check=True)
+
+    def commit(self, value):
+        (self.repo / "marker").write_text(value)
+        def git(*args):
+            return subprocess.check_output(["git", "-C", self.repo, *args], text=True).strip()
+        git("add", "marker")
+        git("-c", "user.name=test", "-c", "user.email=test@invalid", "commit", "-qm", value)
+        return git("rev-parse", "HEAD")
+
+    def start(self, rev, **env):
+        proc = subprocess.Popen([DELEGATE, self.repo, "copy marker to output", "--base", rev],
+                                env=dict(self.env, **env), text=True,
+                                stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        self.addCleanup(self.stop, proc)
+        return proc
+
+    @staticmethod
+    def stop(proc):
+        if proc.poll() is None:
+            proc.kill()
+        proc.communicate()
+
+    def running(self, vm, proc):
+        for _ in range(200):
+            if (self.root / vm / "running").exists():
+                return
+            if proc.poll() is not None:
+                self.fail(proc.communicate())
+            time.sleep(.05)
+        self.fail("worker did not start: " + vm)
+
+    def status(self):
+        return subprocess.check_output([SANDBOX, "pool", "status"], env=self.env, text=True)
+
+    def test_parallel_delegates_and_exclusive_maintenance(self):
+        first = self.start(self.commit("one"))
+        self.running("alpha", first)
+        second = self.start(self.commit("two"))
+        self.running("beta", second)
+        self.assertEqual(self.status().count("busy "), 2)
+        self.assertEqual([p.read_text() for p in (self.root / "alpha").glob("*/marker")], ["one"])
+        self.assertEqual([p.read_text() for p in (self.root / "beta").glob("*/marker")], ["two"])
+        for command in ([DELEGATE, self.repo, "third"], [SANDBOX, "destroy", "beta"]):
+            result = subprocess.run(command, env=self.env, capture_output=True, text=True)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("busy", result.stderr)
+        for proc, vm, marker in ((first, "alpha", "one"), (second, "beta", "two")):
+            (self.root / vm / "finish").touch()
+            out, err = proc.communicate(timeout=10)
+            self.assertEqual(proc.returncode, 0, err)
+            receipt = json.loads(out.splitlines()[-1])
+            self.assertEqual(receipt["vm"], vm)
+            self.assertEqual(json.loads(Path(receipt["run"]).read_text()), {"ok": True, "vm": vm})
+            self.assertIn("+" + marker, Path(receipt["patch"]).read_text())
+        self.assertEqual(self.status().count("\tfree"), 2)
+
+    def test_pin_ignores_pool_and_abandoned_lock_metadata(self):
+        locks = self.root / ".agy-delegate/locks"
+        locks.mkdir(parents=True)
+        (locks / "beta").write_text("terminated-job\n")
+        proc = self.start(self.commit("only"), AGY_VM="beta")
+        self.running("beta", proc)
+        self.assertFalse((self.root / "alpha" / "running").exists())
+        (self.root / "beta" / "finish").touch()
+        out, err = proc.communicate(timeout=10)
+        self.assertEqual(proc.returncode, 0, err)
+        self.assertEqual(json.loads(out.splitlines()[-1])["vm"], "beta")
+
+    def test_unsigned_member_and_invalid_names(self):
+        (self.root / "alpha/unsigned").touch()
+        proc = self.start(self.commit("next"))
+        self.running("beta", proc)
+        (self.root / "beta" / "finish").touch()
+        proc.communicate(timeout=10)
+        self.assertEqual(proc.returncode, 0)
+        bad = self.start("HEAD", AGY_VM="../other")
+        self.assertIn("Invalid VM", bad.communicate()[1])
+        self.assertNotEqual(bad.returncode, 0)

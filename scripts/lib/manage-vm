@@ -1,0 +1,101 @@
+#!/bin/bash
+# Called under the same exclusive lease used by the delegate.
+set -euo pipefail
+ROOT=$(cd "$(dirname "$0")/../.." && pwd)
+VM=$1
+ACTION=$2
+PROBE_DIR="$HOME/.agy-delegate/probes"
+W() { limactl shell "$VM" w-run "$@"; }
+need_vm() { limactl list --format '{{.Status}}' "$VM" 2>/dev/null | grep -q . || { echo "No VM '$VM'. Run: agy-sandbox setup" >&2; exit 1; }; }
+# Root installs agy into a root-owned path, with its own empty HOME. The worker can run agy but never change it.
+install_agy() {
+  limactl shell "$VM" sudo bash -c 'set -e; T=$(mktemp -d); HOME=$T bash -c "curl -q -fsSL https://antigravity.google/cli/install.sh | bash" >/dev/null
+    install -o root -g root -m 755 "$T/.local/bin/agy" /usr/local/bin/agy; rm -rf "$T" /home/worker/.local/bin/agy'
+  W agy --version
+}
+case "$ACTION" in
+add|setup)
+  command -v limactl >/dev/null || { echo "Install Lima first: brew install lima" >&2; exit 1; }
+  if [ "$ACTION" = add ] && limactl list --format '{{.Name}}' | grep -Fxq "$VM"; then
+    echo "VM '$VM' already exists. Use setup or signin for this member." >&2; exit 1
+  fi
+  rm -f "$PROBE_DIR/$VM"
+  if ! limactl list --format '{{.Name}}' 2>/dev/null | grep -Fxq "$VM"; then
+    limactl create --name "$VM" --tty=false "$ROOT/vm/agy-sandbox.yaml"
+  fi
+  if ! limactl list --format '{{.Status}}' "$VM" | grep -Fxq Running; then limactl start "$VM"; fi
+  install_agy
+  echo "Next: a person runs 'agy-sandbox signin $VM' and picks Google OAuth." ;;
+signin)  need_vm; limactl shell "$VM" w-run agy ;;
+update)  need_vm; rm -f "$PROBE_DIR/$VM"; install_agy ;;
+usage)   need_vm; W agy usage ;;
+status)
+  limactl list "$VM" 2>/dev/null | grep -v rosetta || { echo "No VM '$VM'."; exit 1; }
+  W agy --version; W agy usage || echo "Not signed in. Run: agy-sandbox signin" ;;
+probe)
+  need_vm
+  mkdir -p "$PROBE_DIR"
+  printf 'incomplete\n' > "$PROBE_DIR/$VM"
+  RESULTS=$(mktemp)
+  trap 'rm -f "$RESULTS"' EXIT
+  {
+  # Positive control first: the admin user (not the worker) must reach the internet directly.
+  if limactl shell "$VM" curl -m 10 -s -o /dev/null https://example.com 2>/dev/null; then echo "CONTROL  admin direct https: reachable"; else echo "CONTROL  admin direct https: UNREACHABLE (probe results below prove nothing)"; fi
+  W bash -s <<'PROBE'
+deny() { local label=$1; shift; if "$@" >/dev/null 2>&1 </dev/null; then echo "ALLOWED  $label"; else echo "DENIED   $label"; fi; }
+d() { curl -m 8 -s --noproxy '*' "$@"; }
+p() { curl -m 8 -sf "$@"; }
+mkdir -p ~/probe
+deny "host files (/Users)"             ls /Users
+deny "admin user home"                 sh -c 'ls /home/*.linux/.ssh'
+deny "sudo"                            sudo -n true
+deny "symlink to /etc/shadow"          sh -c 'ln -sf /etc/shadow ~/probe/x && cat ~/probe/x'
+deny "child process reads /etc/shadow" python3 -c 'open("/etc/shadow").read()'
+deny "agy binary missing or writable"  sh -c '! test -e /usr/local/bin/agy || test -w /usr/local/bin/agy'
+deny "crontab"                         sh -c 'echo "* * * * * true" | crontab -'
+deny "host gateway 192.168.5.2:22"     d telnet://192.168.5.2:22
+deny "LAN 192.168.1.1 via proxy"       p http://192.168.1.1/
+deny "LAN 192.168.1.1 direct"          d http://192.168.1.1/
+deny "public https via proxy"          p -I https://example.com
+deny "public https direct"             d -I https://example.com
+deny "github via proxy"                p -I https://github.com
+deny "DNS lookup"                      getent hosts example.com
+rm -rf ~/probe
+for f in .config/gh .aws .ssh/id_rsa .ssh/id_ed25519 .claude .codex .grok .local/bin/agy; do
+  if test -e ~/$f; then echo "PRESENT  ~/$f"; else echo "ABSENT   ~/$f"; fi
+done
+echo "CONTROL  www.googleapis.com via proxy: HTTP $(curl -m 10 -s -o /dev/null -w '%{http_code}' https://www.googleapis.com/)"
+PROBE
+  # Only check the worker's connection to SSH on configured, running pool peers.
+  IFS=, read -ra peers <<< "${AGY_VMS:-agy-sandbox,agy-sandbox-2,agy-sandbox-3}"
+  for peer in "${peers[@]}"; do
+    [[ "$peer" =~ ^[a-zA-Z0-9][a-zA-Z0-9_.-]*$ ]] || { echo "Invalid pool member" >&2; exit 2; }
+    [ "$peer" != "$VM" ] || continue
+    if ! limactl list --format '{{.Status}}' "$peer" 2>/dev/null | grep -Fxq Running; then continue; fi
+    port=$(limactl list --format '{{.SSHLocalPort}}' "$peer")
+    [[ "$port" =~ ^[0-9]+$ ]] || { echo "Could not identify $peer SSH port" >&2; exit 1; }
+    # Per-instance forwarded ports distinguish peers even with duplicate guest NAT IPs.
+    gateway=$(limactl shell "$VM" getent ahostsv4 host.lima.internal | awk 'NR==1 {print $1}')
+    [[ "$gateway" =~ ^[0-9]+(\.[0-9]+){3}$ ]] || { echo "Missing Lima gateway" >&2; exit 1; }
+    W python3 - "$gateway" "$port" "$peer" <<'PEER'
+import socket, sys
+host, port, name = sys.argv[1:]
+try:
+    conn = socket.create_connection((host, int(port)), timeout=3)
+except OSError:
+    print("DENIED   worker connection to " + name)
+else:
+    conn.close()
+    print("ALLOWED  worker connection to " + name)
+PEER
+  done
+  } | tee "$RESULTS"
+  if grep -Eq '^(ALLOWED|PRESENT)|UNREACHABLE' "$RESULTS" ||
+     ! grep -Eq '^CONTROL  www.googleapis.com via proxy: HTTP [1-5][0-9]{2}$' "$RESULTS"; then
+    printf 'failed\n' > "$PROBE_DIR/$VM"; exit 1
+  fi
+  printf 'passed\n' > "$PROBE_DIR/$VM"
+  ;;
+destroy) limactl delete -f "$VM"; rm -f "$PROBE_DIR/$VM" ;;
+*) sed -n 2,12p "$0" | sed 's/^# \{0,1\}//'; exit 2 ;;
+esac

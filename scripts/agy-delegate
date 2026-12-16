@@ -7,9 +7,8 @@
 # Your repo is never written. The patch lands in ~/.agy-delegate/jobs/<id>/patch.diff.
 # Review it, then apply it yourself:  git -C <repo-dir> apply ~/.agy-delegate/jobs/<id>/patch.diff
 #
-# Environment: AGY_VM (default agy-sandbox), AGY_MODEL (default gemini-4-neon-medium), AGY_TIMEOUT (default 1200).
+# Environment: AGY_VM (pin), AGY_VMS (comma-separated pool), AGY_MODEL (default gemini-4-neon-medium), AGY_TIMEOUT (default 1200).
 set -euo pipefail
-VM=${AGY_VM:-agy-sandbox}
 MODEL=${AGY_MODEL:-gemini-4-neon-medium}
 TIMEOUT=${AGY_TIMEOUT:-1200}
 BASE=HEAD
@@ -29,60 +28,5 @@ done
 
 git -C "$REPO" rev-parse --git-dir >/dev/null
 REV=$(git -C "$REPO" rev-parse --verify "$BASE^{commit}")
-limactl list --format '{{.Name}}' 2>/dev/null | grep -qx "$VM" || { echo "No VM '$VM'. Run: agy-sandbox setup, then agy-sandbox signin" >&2; exit 1; }
-limactl list --format '{{.Status}}' "$VM" 2>/dev/null | grep -q Running || limactl start "$VM" >/dev/null 2>&1
-ID=$(date +%Y%m%d-%H%M%S)-$$-$(basename "$REPO" | tr -c 'A-Za-z0-9._-\n' _)
-OUT="$HOME/.agy-delegate/jobs/$ID"; mkdir -p "$OUT"
-# One job at a time: cleanup stops every worker process in the VM.
-LOCK="$HOME/.agy-delegate/lock"
-mkdir "$LOCK" 2>/dev/null || { echo "Another agy-delegate job is running. If none is, remove $LOCK." >&2; exit 1; }
-LOG="$OUT/driver.log"
-STEP="start"
-# Stop every worker process and delete this job's files from the VM, on success and on failure.
-cleanup() { limactl shell "$VM" sudo bash -c "pkill -KILL -u worker; rm -rf /home/worker/jobs/$ID /tmp/$ID.tar /tmp/$ID.prompt" >>"$LOG" 2>&1 || true; rm -f "$OUT/base.tar"; rmdir "$LOCK" 2>/dev/null || true; }
-trap cleanup EXIT
-trap 'printf "{\"job\":\"%s\",\"exit\":1,\"failed_step\":\"%s\",\"log\":\"%s\"}\n" "$ID" "$STEP" "$LOG"' ERR
-# A job never inherits processes from an earlier job.
-limactl shell "$VM" sudo pkill -KILL -u worker >>"$LOG" 2>&1 || true
-
-# 1. Ship a clean export of the pinned revision.
-STEP="export"
-git -C "$REPO" archive --format=tar "$REV" > "$OUT/base.tar"
-limactl copy "$OUT/base.tar" "$VM:/tmp/$ID.tar" 2>>"$LOG"
-limactl shell "$VM" sudo bash -s "$ID" 2>>"$LOG" <<'GUEST'
-set -e
-J=/home/worker/jobs/$1; rm -rf "$J"; mkdir -p "$J"
-tar -xf "/tmp/$1.tar" -C "$J"; rm -f "/tmp/$1.tar"
-chown -R worker:worker /home/worker/jobs
-GUEST
-limactl shell "$VM" w-run bash -c "cd ~/jobs/$ID && git init -q && printf '__pycache__/\n*.pyc\nnode_modules/\n.venv/\n' >> .git/info/exclude && git add -A -f && git -c user.name=base -c user.email=base@invalid commit -qm base --allow-empty" 2>>"$LOG"
-BASE_SHA=$(limactl shell "$VM" w-run git -C "jobs/$ID" rev-parse HEAD 2>>"$LOG" | tr -d '[:space:]')
-[[ $BASE_SHA =~ ^[0-9a-f]{40}$ ]]
-
-# 2. Run the worker headless, with no permission prompts, inside the VM only.
-PROMPT="$TASK
-
-Rules: work only in the current directory. Do not commit. Do not push. When done, say which files you changed and how you checked the change."
-printf '%s' "$PROMPT" > "$OUT/prompt.txt"
-STEP="run"
-limactl copy "$OUT/prompt.txt" "$VM:/tmp/$ID.prompt" 2>>"$LOG"
-limactl shell "$VM" sudo chown worker "/tmp/$ID.prompt" 2>>"$LOG"
-trap - ERR
-set +e
-limactl shell "$VM" w-run bash -c "cd ~/jobs/$ID && timeout $TIMEOUT agy -p \"\$(cat /tmp/$ID.prompt)\" --dangerously-skip-permissions --model $MODEL --output-format json" \
-  > "$OUT/run.json" 2> "$OUT/stderr.txt"
-RC=$?
-set -e
-trap 'printf "{\"job\":\"%s\",\"exit\":1,\"failed_step\":\"%s\",\"log\":\"%s\"}\n" "$ID" "$STEP" "$LOG"' ERR
-{ grep -v rosetta "$OUT/stderr.txt" || true; } > "$OUT/stderr.clean"; mv "$OUT/stderr.clean" "$OUT/stderr.txt"
-
-# 3. Collect the patch against the base commit, so worker commits and new files are included.
-STEP="collect"
-limactl shell "$VM" sudo pkill -KILL -u worker >>"$LOG" 2>&1 || true
-limactl shell "$VM" w-run bash -c "cd ~/jobs/$ID && git add -A && git diff --cached --binary $BASE_SHA" > "$OUT/patch.diff" 2>>"$LOG"
-limactl shell "$VM" w-run bash -c "cd ~/jobs/$ID && git diff --cached --stat --summary $BASE_SHA" > "$OUT/stat.txt" 2>>"$LOG"
-
-cat "$OUT/stat.txt"
-if [ -s "$OUT/stderr.txt" ]; then echo "--- worker stderr (check for skipped actions):"; cat "$OUT/stderr.txt"; fi
-printf '{"job":"%s","exit":%d,"base":"%s","patch":"%s","run":"%s"}\n' "$ID" "$RC" "$REV" "$OUT/patch.diff" "$OUT/run.json"
-exit $RC
+ROOT=$(cd "$(dirname "$(readlink -f "$0")")" && pwd)
+exec python3 "$ROOT/lib/vm-pool.py" delegate "$ROOT/lib/run-job" "$REPO" "$TASK" "$REV" "$MODEL" "$TIMEOUT"
