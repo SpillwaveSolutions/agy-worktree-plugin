@@ -4,7 +4,7 @@ Hand a well-scoped coding task from Claude Code, Codex, or Grok Build to a headl
 
 | | |
 |---|---|
-| **Version** | 0.1.0 |
+| **Version** | 0.2.0 |
 | **Hosts** | Claude Code, Codex, Grok Build |
 | **Needs** | macOS with [Lima](https://lima-vm.io) (`brew install lima`), a personal Google AI plan |
 | **Origin** | Planning board #345, pilot #362 |
@@ -109,7 +109,7 @@ Each running VM uses 2 CPUs and 4 GiB of RAM and has a 20 GiB virtual disk. Thre
 
 `pool status` lists the Lima state, sign-in check, last probe result and current lease. A busy VM shows its job ID. The driver checks sign-in with `agy usage` before a delegation. Per-VM operating-system locks release when their holders exit. Empty or stale metadata files in `~/.agy-delegate/locks` can stay in place. Finish jobs started with version 0.1.0 before switching every driver to the pool scripts. Older drivers use a separate global lock.
 
-All lifecycle commands accept a VM name. For example, `agy-sandbox usage agy-sandbox-2` queries the plan from the second worker. The probe on a running VM also checks its worker's direct connection to SSH on each other running pool member. The final job receipt and `run.json` identify the selected VM. The original worker output is in `worker-output.json` alongside the patch.
+All lifecycle commands accept a VM name. For example, `agy-sandbox usage agy-sandbox-2` queries the plan from the second worker. The probe also checks that the worker cannot reach the SSH server of each other running pool VM, directly or through the proxy. The admin user makes the same connection first, so a `DENIED` line proves the firewall works. A `SKIPPED` line names a pool VM that is not running. The final job receipt and `run.json` identify the selected VM. The original worker output is in `worker-output.json` alongside the patch.
 
 ## Delegate a task
 
@@ -123,6 +123,7 @@ agy-delegate <repo-dir> "<task>" [--model M] [--timeout SECONDS] [--base REV]
 |---|---|---|
 | `AGY_VM` | unset | Pin a delegation to one VM |
 | `AGY_VMS` | `agy-sandbox,agy-sandbox-2,agy-sandbox-3` | Ordered, comma-separated pool |
+| `AGY_BACKEND` | `lima` | VM backend. `lima` is the only supported value. The scripts refuse any other value. |
 | `AGY_POOL_WAIT` | `600` | Seconds to wait for a busy member. Set to zero for an immediate result. |
 | `AGY_MODEL` | `gemini-4-neon-medium` | Model for the worker |
 | `AGY_TIMEOUT` | `1200` | Seconds before the run stops |
@@ -148,3 +149,5 @@ With two idle, provisioned VMs running, the following integration test sends sep
 ```bash
 python3 tests/live_pool.py agy-sandbox agy-sandbox-2
 ```
+
+Every VM operation goes through the functions in `scripts/lib/backend-lima.sh`. To add a backend, write `scripts/lib/backend-<name>.sh` with the same functions and add the name to `BACKENDS` in `scripts/lib/vm-pool.py`.

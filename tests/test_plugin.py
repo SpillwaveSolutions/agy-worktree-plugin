@@ -16,7 +16,7 @@ def run(*args):
 
 class Scripts(unittest.TestCase):
     def test_bash_syntax(self):
-        for s in (*SCRIPTS, "scripts/lib/run-job", "scripts/lib/manage-vm"):
+        for s in (*SCRIPTS, "scripts/lib/run-job", "scripts/lib/manage-vm", "scripts/lib/backend-lima.sh"):
             self.assertEqual(run("bash", "-n", s).returncode, 0, s)
 
     def test_usage_exits_2(self):

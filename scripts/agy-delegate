@@ -7,13 +7,14 @@
 # Your repo is never written. The patch lands in ~/.agy-delegate/jobs/<id>/patch.diff.
 # Review it, then apply it yourself:  git -C <repo-dir> apply ~/.agy-delegate/jobs/<id>/patch.diff
 #
-# Environment: AGY_VM (pin), AGY_VMS (comma-separated pool), AGY_MODEL (default gemini-4-neon-medium), AGY_TIMEOUT (default 1200).
+# Environment: AGY_VM (pin), AGY_VMS (comma-separated pool), AGY_BACKEND (only lima),
+# AGY_POOL_WAIT (default 600), AGY_MODEL (default gemini-4-neon-medium), AGY_TIMEOUT (default 1200).
 set -euo pipefail
 MODEL=${AGY_MODEL:-gemini-4-neon-medium}
 TIMEOUT=${AGY_TIMEOUT:-1200}
 BASE=HEAD
 
-[ $# -ge 2 ] || { sed -n 2,10p "$0" | sed 's/^# \{0,1\}//'; exit 2; }
+[ $# -ge 2 ] || { sed -n 2,11p "$0" | sed 's/^# \{0,1\}//'; exit 2; }
 REPO=$(cd "$1" && pwd); TASK=$2; shift 2
 while [ $# -gt 0 ]; do
   case $1 in

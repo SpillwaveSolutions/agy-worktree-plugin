@@ -1,4 +1,4 @@
-"""Select and lease a Lima VM. The kernel releases a lease on process exit."""
+"""Select and lease a pool VM. The kernel releases a lease on process exit."""
 
 import fcntl
 import os
@@ -11,6 +11,8 @@ import uuid
 
 STATE = Path.home() / ".agy-delegate"
 DEFAULT_POOL = "agy-sandbox,agy-sandbox-2,agy-sandbox-3"
+BACKENDS = ("lima",)
+LEASE_FD = 9  # backend-*.sh closes this descriptor for background VM processes.
 
 
 def names(value):
@@ -38,22 +40,31 @@ def run_locked(stream, vm, job, command):
     stream.truncate()
     stream.write(job + "\n")
     stream.flush()
-    os.set_inheritable(stream.fileno(), True)
+    os.dup2(stream.fileno(), LEASE_FD)
     os.execvp("bash", ["bash", command[0], vm, job, *command[1:]])
 
 
-def lima(*args):
-    return subprocess.run(["limactl", *args], text=True, stdout=subprocess.PIPE,
+def select_backend():
+    name = os.getenv("AGY_BACKEND") or "lima"
+    if name not in BACKENDS:
+        print(f"Unsupported AGY_BACKEND {name!r}. This version supports only: " + ", ".join(BACKENDS),
+              file=sys.stderr)
+        sys.exit(2)
+    os.environ["AGY_BACKEND"] = name  # run-job and manage-vm source backend-$AGY_BACKEND.sh.
+
+
+def backend(function, *args):
+    script = Path(__file__).with_name("backend-" + os.environ["AGY_BACKEND"] + ".sh")
+    return subprocess.run(["bash", script, function, *args], text=True, stdout=subprocess.PIPE,
                           stderr=subprocess.DEVNULL)
 
 
 def state(vm):
-    result = lima("list", "--format", "{{.Status}}", vm)
-    return result.stdout.strip() if result.returncode == 0 and result.stdout.strip() else "missing"
+    return backend("vm_state", vm).stdout.strip() or "missing"
 
 
 def signed_in(vm):
-    return lima("shell", vm, "w-run", "agy", "usage").returncode == 0
+    return backend("vm_worker", vm, "agy", "usage").returncode == 0
 
 
 def delegate(command):
@@ -79,7 +90,7 @@ def delegate(command):
                 if status == "missing":
                     reasons.append(vm + " missing")
                     continue
-                if status != "Running" and lima("start", vm).returncode:
+                if status != "Running" and backend("vm_start", vm).returncode:
                     reasons.append(vm + " could not start")
                     continue
                 if not signed_in(vm):
@@ -113,6 +124,7 @@ def pool_status():
 
 def main():
     mode, *args = sys.argv[1:]
+    select_backend()
     if mode == "delegate":
         delegate(args)
     elif mode == "status":

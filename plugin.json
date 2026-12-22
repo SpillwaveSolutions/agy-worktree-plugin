@@ -1,7 +1,7 @@
 {
   "$schema": "https://agent-plugins.org/schemas/1.0.0/plugin.schema.json",
   "name": "agy-worktree",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "Delegate coding tasks to a headless Google Antigravity (agy -p) worker that runs with no permission prompts inside an isolated Lima VM. The driver gets a patch to review, and the work uses the user's Google AI plan quota. Claude Code, Codex, and Grok Build.",
   "author": {
     "name": "Rick Hightower",

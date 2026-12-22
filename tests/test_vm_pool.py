@@ -21,7 +21,13 @@ op = args.pop(0)
 if op == "list":
     vm = args[-1]
     if vm not in ("alpha", "beta"): sys.exit(1)
-    print("Running"); sys.exit()
+    print("Stopped" if (root / vm / "stopped").exists() else "Running"); sys.exit()
+if op == "start":
+    # Like the real limactl, leave a background host agent that keeps inherited descriptors.
+    (root / args[-1] / "stopped").unlink()
+    agent = subprocess.Popen(["sleep", "30"], close_fds=False, stdin=subprocess.DEVNULL,
+                             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    (root / "agent").write_text(str(agent.pid)); sys.exit()
 if op == "copy":
     src, dst = args
     vm, path = dst.split(":", 1)
@@ -45,6 +51,7 @@ if args[:3] == ["sudo", "bash", "-c"]:
         shutil.rmtree(guest / active.read_text()); active.unlink()
     sys.exit()
 if args[0:2] == ["sudo", "chown"]: sys.exit()
+if args[:3] == ["w-run", "agy", "--version"]: print("fake"); sys.exit()
 if args[:3] == ["w-run", "agy", "usage"]: sys.exit(int((guest / "unsigned").exists()))
 job = guest / (guest / "active").read_text()
 if args[:2] == ["w-run", "git"]: git("rev-parse", "HEAD"); sys.exit()
@@ -163,3 +170,27 @@ class Pool(unittest.TestCase):
         bad = self.start("HEAD", AGY_VM="../other")
         self.assertIn("Invalid VM", bad.communicate()[1])
         self.assertNotEqual(bad.returncode, 0)
+
+    def test_started_vm_does_not_keep_the_lease(self):
+        (self.root / "beta/stopped").touch()
+        result = subprocess.run([SANDBOX, "setup", "beta"], env=self.env, capture_output=True, text=True)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.addCleanup(os.kill, int((self.root / "agent").read_text()), 9)
+        self.assertEqual(self.status().count("\tfree"), 2)
+
+    def test_only_the_lima_backend_is_accepted(self):
+        for value in ("docker", "../lima", "LIMA"):
+            for command in ([DELEGATE, self.repo, "task", "--base", self.commit(value)],
+                            [SANDBOX, "pool", "status"], [SANDBOX, "destroy", "beta"]):
+                result = subprocess.run(command, env=dict(self.env, AGY_BACKEND=value),
+                                        capture_output=True, text=True)
+                self.assertEqual(result.returncode, 2, command)
+                self.assertIn("supports only: lima", result.stderr)
+        explicit = subprocess.check_output([SANDBOX, "pool", "status"], text=True,
+                                           env=dict(self.env, AGY_BACKEND="lima"))
+        self.assertEqual(explicit, self.status())
+
+    def test_limactl_is_called_only_by_the_backend(self):
+        callers = [p.name for p in (ROOT / "scripts").rglob("*")
+                   if p.is_file() and "__pycache__" not in p.parts and "limactl" in p.read_text()]
+        self.assertEqual(callers, ["backend-lima.sh"])
