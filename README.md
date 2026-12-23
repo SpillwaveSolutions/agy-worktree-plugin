@@ -37,6 +37,8 @@ Each job starts and ends by stopping the worker processes in its leased VM. The 
 
 ## Install
 
+The install commands pin `v0.1.0`, because no `v0.2.0` tag exists yet. Version 0.1.0 has no VM pool. The release of 0.2.0 must update these pins.
+
 ### Claude Code
 
 ```bash
@@ -87,7 +89,7 @@ Run these steps for the first VM on each Mac. The host scripts require Python 3,
    agy-sandbox signin
    ```
 
-3. Check the isolation. The first line must say `reachable`, and every check line must say `DENIED` or `ABSENT`:
+3. Check the isolation. Each `CONTROL` line must say `reachable` or print an HTTP code. Every check line must say `DENIED` or `ABSENT`:
 
    ```bash
    agy-sandbox probe
@@ -107,9 +109,9 @@ agy-sandbox pool status
 
 Each running VM uses 2 CPUs and 4 GiB of RAM and has a 20 GiB virtual disk. Three running VMs use 12 GiB of RAM. Each VM needs its own human sign-in. All workers share the same Google AI plan quota. Use fresh VMs so credentials stay in the instance where you signed in.
 
-`pool status` lists the Lima state, sign-in check, last probe result and current lease. A busy VM shows its job ID. The driver checks sign-in with `agy usage` before a delegation. Per-VM operating-system locks release when their holders exit. Empty or stale metadata files in `~/.agy-delegate/locks` can stay in place. Finish jobs started with version 0.1.0 before switching every driver to the pool scripts. Older drivers use a separate global lock.
+`pool status` lists the Lima state, sign-in check, last probe result and current lease. A busy VM shows its job ID, and its sign-in state comes from the check at the start of that job. The driver checks sign-in with `agy usage` before a delegation. Per-VM operating-system locks release when their holders exit. Empty or stale metadata files in `~/.agy-delegate/locks` can stay in place. Finish jobs started with version 0.1.0 before switching every driver to the pool scripts. Older drivers use a separate global lock.
 
-All lifecycle commands accept a VM name. For example, `agy-sandbox usage agy-sandbox-2` queries the plan from the second worker. The probe also checks that the worker cannot reach the SSH server of each other running pool VM, directly or through the proxy. The admin user makes the same connection first, so a `DENIED` line proves the firewall works. A `SKIPPED` line names a pool VM that is not running. The final job receipt and `run.json` identify the selected VM. The original worker output is in `worker-output.json` alongside the patch.
+All lifecycle commands accept a VM name. For example, `agy-sandbox usage agy-sandbox-2` queries the plan from the second worker. The probe also checks that the worker cannot reach the SSH server of each other running pool VM, directly or through the proxy. The admin user makes the same connection first, so a `DENIED` line proves the firewall works. An `ABSENT` line names a pool VM that does not exist. A `SKIPPED` line names a pool VM that exists but does not run. The probe then records `not proven` and exits with code 1. Start that VM and run the probe again. A new pool VM clears all earlier probe results. The final job receipt and `run.json` identify the selected VM. The original worker output is in `worker-output.json` alongside the patch.
 
 ## Delegate a task
 
@@ -143,6 +145,7 @@ python3 tools/check_consistency.py
 python3 -m unittest discover -s tests -v
 ```
 
+CI runs these checks with a fake `limactl`. CI has no macOS host for two real VMs, so run the next test by hand before each release and record the result in the pull request.
 
 With two idle, provisioned VMs running, the following integration test sends separate commits of a temporary fixture repo through the real Lima driver. It substitutes a deterministic worker for the model call. It checks that the two jobs overlap, each patch contains its own marker, each guest cannot see the other checkout, and both leases release. It uses no Google quota.
 

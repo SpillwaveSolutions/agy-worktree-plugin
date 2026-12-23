@@ -26,6 +26,9 @@
     "com.spillwave.agy-worktree": {
       "settings": [
         "AGY_VM",
+        "AGY_VMS",
+        "AGY_BACKEND",
+        "AGY_POOL_WAIT",
         "AGY_MODEL",
         "AGY_TIMEOUT"
       ],

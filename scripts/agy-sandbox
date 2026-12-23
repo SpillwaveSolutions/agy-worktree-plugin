@@ -5,7 +5,7 @@
 #   agy-sandbox signin    interactive Google sign-in inside the VM (needs a person)
 #   agy-sandbox status    VM state, agy version, sign-in and quota
 #   agy-sandbox usage     quota report (agy usage) as the worker
-#   agy-sandbox probe     escape checks: every line must say DENIED or ABSENT
+#   agy-sandbox probe     escape checks: every check must say DENIED or ABSENT
 #   agy-sandbox update    update agy inside the VM
 #   agy-sandbox destroy   delete the VM and the Google login in it
 #

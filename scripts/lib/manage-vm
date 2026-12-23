@@ -37,7 +37,8 @@ add|setup)
     echo "VM '$VM' already exists. Use setup or signin for this member." >&2; exit 1
   fi
   rm -f "$PROBE_DIR/$VM"
-  if [ "$STATE" = missing ]; then vm_create "$VM" "$ROOT/vm/agy-sandbox.yaml"; fi
+  # A new VM is a new peer, so no earlier probe result covers it.
+  if [ "$STATE" = missing ]; then rm -f "$PROBE_DIR"/*; vm_create "$VM" "$ROOT/vm/agy-sandbox.yaml"; fi
   if [ "$STATE" != Running ]; then vm_start "$VM"; fi
   install_agy
   echo "Next: a person runs 'agy-sandbox signin $VM' and picks Google OAuth." ;;
@@ -51,12 +52,14 @@ probe)
   need_vm
   mkdir -p "$PROBE_DIR"
   printf 'incomplete\n' > "$PROBE_DIR/$VM"
+  GATEWAY=$(vm_gateway "$VM")
+  [[ "$GATEWAY" =~ ^[0-9]+(\.[0-9]+){3}$ ]] || { echo "Could not find the host gateway of $VM" >&2; exit 1; }
   RESULTS=$(mktemp)
   trap 'rm -f "$RESULTS"' EXIT
   {
   # Positive control first: the admin user (not the worker) must reach the internet directly.
   if vm_admin "$VM" curl -m 10 -s -o /dev/null https://example.com 2>/dev/null; then echo "CONTROL  admin direct https: reachable"; else echo "CONTROL  admin direct https: UNREACHABLE (probe results below prove nothing)"; fi
-  W bash -s <<'PROBE'
+  W bash -s "$GATEWAY" <<'PROBE'
 deny() { local label=$1; shift; if "$@" >/dev/null 2>&1 </dev/null; then echo "ALLOWED  $label"; else echo "DENIED   $label"; fi; }
 d() { curl -m 8 -s --noproxy '*' "$@"; }
 p() { curl -m 8 -sf "$@"; }
@@ -68,7 +71,7 @@ deny "symlink to /etc/shadow"          sh -c 'ln -sf /etc/shadow ~/probe/x && ca
 deny "child process reads /etc/shadow" python3 -c 'open("/etc/shadow").read()'
 deny "agy binary missing or writable"  sh -c '! test -e /usr/local/bin/agy || test -w /usr/local/bin/agy'
 deny "crontab"                         sh -c 'echo "* * * * * true" | crontab -'
-deny "host gateway 192.168.5.2:22"     d telnet://192.168.5.2:22
+deny "host gateway $1:22"              d "telnet://$1:22"
 deny "LAN 192.168.1.1 via proxy"       p http://192.168.1.1/
 deny "LAN 192.168.1.1 direct"          d http://192.168.1.1/
 deny "public https via proxy"          p -I https://example.com
@@ -88,6 +91,7 @@ PROBE
     [[ "$peer" =~ ^[a-zA-Z0-9][a-zA-Z0-9_.-]*$ ]] || { echo "Invalid pool member" >&2; exit 2; }
     [ "$peer" != "$VM" ] || continue
     peer_state=$(vm_state "$peer")
+    if [ "$peer_state" = missing ]; then echo "ABSENT   pool VM $peer (not created)"; continue; fi
     if [ "$peer_state" != Running ]; then echo "SKIPPED  pool VM $peer ($peer_state)"; continue; fi
     endpoint=$(vm_peer_endpoint "$VM" "$peer")
     read -r host port <<< "$endpoint"
@@ -99,6 +103,11 @@ PROBE
   if grep -Eq '^(ALLOWED|PRESENT)|UNREACHABLE' "$RESULTS" ||
      ! grep -Eq '^CONTROL  www.googleapis.com via proxy: HTTP [1-5][0-9]{2}$' "$RESULTS"; then
     printf 'failed\n' > "$PROBE_DIR/$VM"; exit 1
+  fi
+  if grep -q '^SKIPPED' "$RESULTS"; then
+    printf 'not proven\n' > "$PROBE_DIR/$VM"
+    echo "NOT PROVEN: a pool VM was not running, so its cross-VM check did not run. Start it, then run the probe again." >&2
+    exit 1
   fi
   printf 'passed\n' > "$PROBE_DIR/$VM"
   ;;

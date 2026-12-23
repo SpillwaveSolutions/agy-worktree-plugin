@@ -18,11 +18,17 @@ import os, pathlib, shutil, subprocess, sys, tarfile, time
 root = pathlib.Path(os.environ["FIXTURE"])
 args = sys.argv[1:]
 op = args.pop(0)
+# No Lima process may inherit the VM lease.
+try: os.fstat(9)
+except OSError: pass
+else: (root / "leaked").write_text(op)
 if op == "list":
     vm = args[-1]
     if vm not in ("alpha", "beta"): sys.exit(1)
+    if "SSHLocalPort" in args[1]: print(60022); sys.exit()
     print("Stopped" if (root / vm / "stopped").exists() else "Running"); sys.exit()
 if op == "start":
+    if (root / args[-1] / "broken").exists(): sys.exit("level=fatal msg=\\"no disk space\\"")
     # Like the real limactl, leave a background host agent that keeps inherited descriptors.
     (root / args[-1] / "stopped").unlink()
     agent = subprocess.Popen(["sleep", "30"], close_fds=False, stdin=subprocess.DEVNULL,
@@ -37,6 +43,13 @@ vm = args.pop(0)
 guest = root / vm
 def git(*cmd): return subprocess.run(["git", "-C", str(job), *cmd], check=True)
 if args[:2] == ["sudo", "pkill"]: sys.exit()
+# The isolation probe: the admin user reaches everything, the worker reaches only the proxy.
+if args[0] == "curl": sys.exit()
+if args[0] == "getent": print("192.168.7.2 STREAM host.lima.internal"); sys.exit()
+if "python3" in args: sys.exit(int(args[0] == "w-run"))
+if args[:3] == ["w-run", "bash", "-s"]:
+    print("DENIED   host gateway " + args[3])
+    print("CONTROL  www.googleapis.com via proxy: HTTP 404"); sys.exit()
 if args[:3] == ["sudo", "bash", "-s"]:
     ident = args[-1]
     job = guest / ident
@@ -52,7 +65,11 @@ if args[:3] == ["sudo", "bash", "-c"]:
     sys.exit()
 if args[0:2] == ["sudo", "chown"]: sys.exit()
 if args[:3] == ["w-run", "agy", "--version"]: print("fake"); sys.exit()
-if args[:3] == ["w-run", "agy", "usage"]: sys.exit(int((guest / "unsigned").exists()))
+if args[:3] == ["w-run", "agy", "usage"]:
+    if (guest / "slow").exists():
+        (guest / "slow").rename(guest / "checking")
+        while not (guest / "finish").exists(): time.sleep(.05)
+    sys.exit(int((guest / "unsigned").exists()))
 job = guest / (guest / "active").read_text()
 if args[:2] == ["w-run", "git"]: git("rev-parse", "HEAD"); sys.exit()
 assert args[:3] == ["w-run", "bash", "-c"], args
@@ -90,6 +107,7 @@ class Pool(unittest.TestCase):
         path.chmod(0o755)
         for vm in ("alpha", "beta"):
             (self.root / vm).mkdir()
+        self.addCleanup(lambda: self.assertFalse((self.root / "leaked").exists(), "limactl inherited the lease"))
         self.repo = self.root / "repo"
         subprocess.run(["git", "init", "-q", self.repo], check=True)
 
@@ -131,6 +149,7 @@ class Pool(unittest.TestCase):
         self.running("alpha", first)
         second = self.start(self.commit("two"))
         self.running("beta", second)
+        self.assertEqual(self.status().count("signed in (at job start)"), 2)
         self.assertEqual(self.status().count("busy "), 2)
         self.assertEqual([p.read_text() for p in (self.root / "alpha").glob("*/marker")], ["one"])
         self.assertEqual([p.read_text() for p in (self.root / "beta").glob("*/marker")], ["two"])
@@ -178,6 +197,55 @@ class Pool(unittest.TestCase):
         self.addCleanup(os.kill, int((self.root / "agent").read_text()), 9)
         self.assertEqual(self.status().count("\tfree"), 2)
 
+    def test_lease_holds_when_the_driver_leaks_descriptors(self):
+        # With 3 to 8 taken, the lock file opens as descriptor 9 itself.
+        leak = "exec " + " ".join(f"{fd}</dev/null" for fd in range(3, 9)) + '; exec "$@"'
+        first = subprocess.Popen(["bash", "-c", leak, "_", DELEGATE, self.repo, "one", "--base", self.commit("one")],
+                                 env=dict(self.env, AGY_VM="alpha"), text=True,
+                                 stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        self.addCleanup(self.stop, first)
+        self.running("alpha", first)
+        second = self.start("HEAD", AGY_VM="alpha")
+        self.assertIn("alpha busy", second.communicate(timeout=10)[1])
+        (self.root / "alpha/finish").touch()
+        self.assertEqual(first.wait(timeout=10), 0)
+        self.assertEqual(self.status().count("\tfree"), 2)
+
+    def test_status_does_not_block_a_job(self):
+        (self.root / "alpha/slow").touch()
+        status = subprocess.Popen([SANDBOX, "pool", "status"], env=self.env, text=True, stdout=subprocess.PIPE)
+        self.addCleanup(self.stop, status)
+        for _ in range(200):
+            if (self.root / "alpha/checking").exists():
+                break
+            time.sleep(.05)
+        job = self.start(self.commit("one"), AGY_VM="alpha")
+        self.running("alpha", job)
+        (self.root / "alpha/finish").touch()
+        self.assertEqual(job.wait(timeout=10), 0)
+        self.assertEqual(status.wait(timeout=10), 0)
+
+    def test_start_failure_shows_the_lima_error(self):
+        for name in ("stopped", "broken"):
+            (self.root / "alpha" / name).touch()
+        failed = self.start(self.commit("one"), AGY_VM="alpha")
+        self.assertIn("no disk space", failed.communicate(timeout=10)[1])
+
+    def probe(self, **env):
+        result = subprocess.run([SANDBOX, "probe", "alpha"], env=dict(self.env, **env), capture_output=True, text=True)
+        return result, (self.root / ".agy-delegate/probes/alpha").read_text().strip()
+
+    def test_probe_passes_only_when_every_existing_peer_was_checked(self):
+        result, recorded = self.probe(AGY_VMS="alpha,beta,gamma")
+        self.assertEqual((result.returncode, recorded), (0, "passed"), result.stdout + result.stderr)
+        self.assertIn("DENIED   host gateway 192.168.7.2", result.stdout)
+        self.assertIn("DENIED   pool VM beta direct", result.stdout)
+        self.assertIn("ABSENT   pool VM gamma", result.stdout)
+        (self.root / "beta/stopped").touch()
+        result, recorded = self.probe()
+        self.assertEqual((result.returncode, recorded), (1, "not proven"))
+        self.assertIn("SKIPPED  pool VM beta (Stopped)", result.stdout)
+
     def test_only_the_lima_backend_is_accepted(self):
         for value in ("docker", "../lima", "LIMA"):
             for command in ([DELEGATE, self.repo, "task", "--base", self.commit(value)],
@@ -194,3 +262,7 @@ class Pool(unittest.TestCase):
         callers = [p.name for p in (ROOT / "scripts").rglob("*")
                    if p.is_file() and "__pycache__" not in p.parts and "limactl" in p.read_text()]
         self.assertEqual(callers, ["backend-lima.sh"])
+        # One wrapper closes the lease descriptor, and every operation uses it.
+        calls = [line for line in (ROOT / "scripts/lib/backend-lima.sh").read_text().splitlines()
+                 if "limactl" in line and not line.startswith("#") and "command -v" not in line]
+        self.assertEqual(calls, ['lima() { limactl "$@" 9>&-; }'])

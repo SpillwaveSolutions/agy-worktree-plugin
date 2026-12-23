@@ -68,7 +68,11 @@ Run these only when `agy-delegate` reports that the VM is missing or not signed 
 
 1. `"$S/agy-sandbox" setup`: creates the VM (Lima, Ubuntu 24.04) and installs `agy` in it. Lima must be installed (`brew install lima`).
 2. `"$S/agy-sandbox" signin`: a person must do this step. Give the user the exact command and tell them to pick **Google OAuth**, not **Use a Google Cloud project**.
-3. `"$S/agy-sandbox" probe`: the first `CONTROL` line must say `reachable`. Every other line must say `DENIED` or `ABSENT`, and the last `CONTROL` line must print an HTTP code. If any line says `ALLOWED` or `PRESENT`, or a `CONTROL` line says `UNREACHABLE`, stop and tell the user. `SKIPPED` names a pool VM that is not running.
+3. `"$S/agy-sandbox" probe`: read the lines by their first word. The command exits with code 0 only when the isolation is proven.
+   - `CONTROL`: `admin direct https` and each `admin to pool VM <name>` must say `reachable`. `www.googleapis.com via proxy` must print an HTTP code.
+   - `DENIED` and `ABSENT`: the expected results. `ABSENT   pool VM <name>` means that this pool VM does not exist.
+   - `ALLOWED`, `PRESENT`, or `UNREACHABLE`: stop and tell the user.
+   - `SKIPPED`: this pool VM exists but does not run, so the probe records `not proven`. Start that VM and run the probe again.
 
 Other commands: `status`, `usage`, `update`, and `destroy`. `destroy` deletes the VM and the Google login in it. Ask the user before you run it.
 
