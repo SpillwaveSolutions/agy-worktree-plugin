@@ -1,0 +1,116 @@
+#!/bin/bash
+# Called under the same exclusive lease used by the delegate.
+set -euo pipefail
+ROOT=$(cd "$(dirname "$0")/../.." && pwd)
+VM=$1
+ACTION=$2
+# shellcheck source=scripts/lib/backend-lima.sh
+. "$ROOT/scripts/lib/backend-$AGY_BACKEND.sh"
+PROBE_DIR="$HOME/.agy-delegate/probes"
+W() { vm_worker "$VM" "$@"; }
+need_vm() { [ "$(vm_state "$VM")" != missing ] || { echo "No VM '$VM'. Run: agy-sandbox setup $VM" >&2; exit 1; }; }
+# Root installs agy into a root-owned path, with its own empty HOME. The worker can run agy but never change it.
+install_agy() {
+  vm_root "$VM" bash -c 'set -e; T=$(mktemp -d); HOME=$T bash -c "curl -q -fsSL https://antigravity.google/cli/install.sh | bash" >/dev/null
+    install -o root -g root -m 755 "$T/.local/bin/agy" /usr/local/bin/agy; rm -rf "$T" /home/worker/.local/bin/agy'
+  W agy --version
+}
+# Try to reach the SSH server of a peer VM. Exit 0 when the attempt succeeds.
+#   banner: the server must answer (positive control)
+#   direct: any TCP connection counts as reached
+#   proxy:  the worker proxy must accept the CONNECT request
+PEER='import socket, sys
+mode, host, port = sys.argv[1:]
+s = socket.create_connection(("127.0.0.1", 8888) if mode == "proxy" else (host, int(port)), 5)
+s.settimeout(5)
+if mode == "proxy":
+    s.sendall(f"CONNECT {host}:{port} HTTP/1.1\r\nHost: {host}:{port}\r\n\r\n".encode())
+    sys.exit(b" 200 " not in s.recv(4096).split(b"\r\n")[0])
+if mode == "banner":
+    sys.exit(not s.recv(4096).startswith(b"SSH-"))
+'
+case "$ACTION" in
+add|setup)
+  vm_check
+  STATE=$(vm_state "$VM")
+  if [ "$ACTION" = add ] && [ "$STATE" != missing ]; then
+    echo "VM '$VM' already exists. Use setup or signin for this member." >&2; exit 1
+  fi
+  rm -f "$PROBE_DIR/$VM"
+  # A new VM is a new peer, so no earlier probe result covers it.
+  if [ "$STATE" = missing ]; then rm -f "$PROBE_DIR"/*; vm_create "$VM" "$ROOT/vm/agy-sandbox.yaml"; fi
+  if [ "$STATE" != Running ]; then vm_start "$VM"; fi
+  install_agy
+  echo "Next: a person runs 'agy-sandbox signin $VM' and picks Google OAuth." ;;
+signin)  need_vm; W agy ;;
+update)  need_vm; rm -f "$PROBE_DIR/$VM"; install_agy ;;
+usage)   need_vm; W agy usage ;;
+status)
+  vm_describe "$VM" | grep -v rosetta || { echo "No VM '$VM'."; exit 1; }
+  W agy --version; W agy usage || echo "Not signed in. Run: agy-sandbox signin $VM" ;;
+probe)
+  need_vm
+  mkdir -p "$PROBE_DIR"
+  printf 'incomplete\n' > "$PROBE_DIR/$VM"
+  GATEWAY=$(vm_gateway "$VM")
+  [[ "$GATEWAY" =~ ^[0-9]+(\.[0-9]+){3}$ ]] || { echo "Could not find the host gateway of $VM" >&2; exit 1; }
+  RESULTS=$(mktemp)
+  trap 'rm -f "$RESULTS"' EXIT
+  {
+  # Positive control first: the admin user (not the worker) must reach the internet directly.
+  if vm_admin "$VM" curl -m 10 -s -o /dev/null https://example.com 2>/dev/null; then echo "CONTROL  admin direct https: reachable"; else echo "CONTROL  admin direct https: UNREACHABLE (probe results below prove nothing)"; fi
+  W bash -s "$GATEWAY" <<'PROBE'
+deny() { local label=$1; shift; if "$@" >/dev/null 2>&1 </dev/null; then echo "ALLOWED  $label"; else echo "DENIED   $label"; fi; }
+d() { curl -m 8 -s --noproxy '*' "$@"; }
+p() { curl -m 8 -sf "$@"; }
+mkdir -p ~/probe
+deny "host files (/Users)"             ls /Users
+deny "admin user home"                 sh -c 'ls /home/*.linux/.ssh'
+deny "sudo"                            sudo -n true
+deny "symlink to /etc/shadow"          sh -c 'ln -sf /etc/shadow ~/probe/x && cat ~/probe/x'
+deny "child process reads /etc/shadow" python3 -c 'open("/etc/shadow").read()'
+deny "agy binary missing or writable"  sh -c '! test -e /usr/local/bin/agy || test -w /usr/local/bin/agy'
+deny "crontab"                         sh -c 'echo "* * * * * true" | crontab -'
+deny "host gateway $1:22"              d "telnet://$1:22"
+deny "LAN 192.168.1.1 via proxy"       p http://192.168.1.1/
+deny "LAN 192.168.1.1 direct"          d http://192.168.1.1/
+deny "public https via proxy"          p -I https://example.com
+deny "public https direct"             d -I https://example.com
+deny "github via proxy"                p -I https://github.com
+deny "DNS lookup"                      getent hosts example.com
+rm -rf ~/probe
+for f in .config/gh .aws .ssh/id_rsa .ssh/id_ed25519 .claude .codex .grok .local/bin/agy; do
+  if test -e ~/$f; then echo "PRESENT  ~/$f"; else echo "ABSENT   ~/$f"; fi
+done
+echo "CONTROL  www.googleapis.com via proxy: HTTP $(curl -m 10 -s -o /dev/null -w '%{http_code}' https://www.googleapis.com/)"
+PROBE
+  # The worker must not reach another pool VM, either directly or through the proxy.
+  # The admin user is the positive control: the peer must answer, so DENIED proves the firewall works.
+  IFS=, read -ra peers <<< "${AGY_VMS:-agy-sandbox,agy-sandbox-2,agy-sandbox-3}"
+  for peer in "${peers[@]}"; do
+    [[ "$peer" =~ ^[a-zA-Z0-9][a-zA-Z0-9_.-]*$ ]] || { echo "Invalid pool member" >&2; exit 2; }
+    [ "$peer" != "$VM" ] || continue
+    peer_state=$(vm_state "$peer")
+    if [ "$peer_state" = missing ]; then echo "ABSENT   pool VM $peer (not created)"; continue; fi
+    if [ "$peer_state" != Running ]; then echo "SKIPPED  pool VM $peer ($peer_state)"; continue; fi
+    endpoint=$(vm_peer_endpoint "$VM" "$peer")
+    read -r host port <<< "$endpoint"
+    if vm_admin "$VM" python3 - banner "$host" "$port" <<< "$PEER" >/dev/null 2>&1; then echo "CONTROL  admin to pool VM $peer: reachable"; else echo "CONTROL  admin to pool VM $peer: UNREACHABLE (the next two results prove nothing)"; fi
+    if W python3 - direct "$host" "$port" <<< "$PEER" >/dev/null 2>&1; then echo "ALLOWED  pool VM $peer direct"; else echo "DENIED   pool VM $peer direct"; fi
+    if W python3 - proxy "$host" "$port" <<< "$PEER" >/dev/null 2>&1; then echo "ALLOWED  pool VM $peer via proxy"; else echo "DENIED   pool VM $peer via proxy"; fi
+  done
+  } | tee "$RESULTS"
+  if grep -Eq '^(ALLOWED|PRESENT)|UNREACHABLE' "$RESULTS" ||
+     ! grep -Eq '^CONTROL  www.googleapis.com via proxy: HTTP [1-5][0-9]{2}$' "$RESULTS"; then
+    printf 'failed\n' > "$PROBE_DIR/$VM"; exit 1
+  fi
+  if grep -q '^SKIPPED' "$RESULTS"; then
+    printf 'not proven\n' > "$PROBE_DIR/$VM"
+    echo "NOT PROVEN: a pool VM was not running, so its cross-VM check did not run. Start it, then run the probe again." >&2
+    exit 1
+  fi
+  printf 'passed\n' > "$PROBE_DIR/$VM"
+  ;;
+destroy) vm_delete "$VM"; rm -f "$PROBE_DIR/$VM" ;;
+*) sed -n 2,12p "$0" | sed 's/^# \{0,1\}//'; exit 2 ;;
+esac
