@@ -14,7 +14,8 @@ jobs:
           python-version: "3.12"
       - name: Consistency
         run: python3 tools/check_consistency.py
+      # tests/live_pool.py needs two macOS vz VMs, so it is a manual release check. See README "Development".
       - name: Unit tests
         run: python3 -m unittest discover -s tests -v
       - name: Shell lint
-        run: shellcheck -S warning scripts/agy-delegate scripts/agy-sandbox
+        run: shellcheck -S warning scripts/agy-delegate scripts/agy-sandbox scripts/lib/run-job scripts/lib/manage-vm scripts/lib/backend-lima.sh
