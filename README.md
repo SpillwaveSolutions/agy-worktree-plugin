@@ -37,21 +37,21 @@ Each job starts and ends by stopping the worker processes in its leased VM. The 
 
 ## Install
 
-The install commands pin `v0.1.0`, because no `v0.2.0` tag exists yet. Version 0.1.0 has no VM pool. The release of 0.2.0 must update these pins.
+The install commands pin `v0.2.0`, the first release with the VM pool.
 
 ### Claude Code
 
 ```bash
-claude plugin marketplace add "https://github.com/SpillwaveSolutions/agy-worktree-plugin.git#v0.1.0"
+claude plugin marketplace add "https://github.com/SpillwaveSolutions/agy-worktree-plugin.git#v0.2.0"
 claude plugin install agy-worktree@agy-worktree-marketplace --scope user
 ```
 
-On Claude Code 2.1.337, `claude plugin list --json` shows `agy-worktree@agy-worktree-marketplace` enabled at version `0.1.0` with scope `user`.
+With the earlier `v0.1.0` pin on Claude Code 2.1.337, `claude plugin list --json` showed `agy-worktree@agy-worktree-marketplace` enabled at version `0.1.0` with scope `user`.
 
 ### Grok Build
 
 ```bash
-grok plugin install SpillwaveSolutions/agy-worktree-plugin@v0.1.0
+grok plugin install SpillwaveSolutions/agy-worktree-plugin@v0.2.0
 ```
 
 Grok Build reads `.claude-plugin/` with no extra setup. `.grok-plugin/marketplace.json` is an optional native pin.
@@ -59,11 +59,11 @@ Grok Build reads `.claude-plugin/` with no extra setup. `.grok-plugin/marketplac
 ### Codex
 
 ```bash
-codex plugin marketplace add SpillwaveSolutions/agy-worktree-plugin --ref v0.1.0
+codex plugin marketplace add SpillwaveSolutions/agy-worktree-plugin --ref v0.2.0
 codex plugin add agy-worktree@agy-worktree-marketplace
 ```
 
-On Codex CLI 0.174.0, `codex plugin list --marketplace agy-worktree-marketplace --json` shows `agy-worktree` installed and enabled at version `0.1.0`.
+With the earlier `v0.1.0` pin on Codex CLI 0.174.0, `codex plugin list --marketplace agy-worktree-marketplace --json` showed `agy-worktree` installed and enabled at version `0.1.0`.
 
 ### Command line (any host)
 
